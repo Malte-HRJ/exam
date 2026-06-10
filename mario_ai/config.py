@@ -56,6 +56,7 @@ class GAConfig:
     history_csv: Path = Path("runs/ga_history.csv")
     plot_path: Path = Path("runs/ga_training.png")
     plot_every: int = 10
+    resume: Path | None = None
 
 
 @dataclass

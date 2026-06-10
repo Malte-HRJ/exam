@@ -33,6 +33,7 @@ def parse_args():
     parser.add_argument("--checkpoint", type=Path, default=Path("runs/best_ga.pt"))
     parser.add_argument("--history-csv", type=Path, default=Path("runs/ga_history.csv"))
     parser.add_argument("--plot", type=Path, default=Path("runs/ga_training.png"))
+    parser.add_argument("--resume", type=Path, default=None, help="Resume GA training from a checkpoint.")
     return parser.parse_args()
 
 
@@ -55,6 +56,7 @@ def main() -> None:
         history_csv=args.history_csv,
         plot_path=args.plot,
         plot_every=args.plot_every,
+        resume=args.resume,
     )
     print(f"Device: {device}")
     train_ga(env_cfg, tile_cfg, ga_cfg, device)

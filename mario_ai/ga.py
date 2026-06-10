@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor
+import csv
 import random
 import time
 from dataclasses import dataclass
@@ -51,6 +52,108 @@ def crossover(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return np.where(mask, a, b).astype(np.uint8)
 
 
+def resize_genome(genome: np.ndarray, target_size: int, action_count: int) -> np.ndarray:
+    genome = np.asarray(genome, dtype=np.uint8).reshape(-1)
+    if len(genome) == target_size:
+        return genome.copy()
+    if len(genome) > target_size:
+        return genome[:target_size].copy()
+    padding = random_genome(target_size - len(genome), action_count)
+    return np.concatenate([genome, padding]).astype(np.uint8)
+
+
+def load_torch_checkpoint(path):
+    try:
+        return torch.load(path, map_location="cpu", weights_only=False)
+    except TypeError:
+        return torch.load(path, map_location="cpu")
+
+
+def load_ga_records(path) -> list[GARecord]:
+    if not path.exists() or path.stat().st_size == 0:
+        return []
+
+    records = []
+    with path.open(newline="") as file:
+        for row in csv.DictReader(file):
+            records.append(
+                GARecord(
+                    generation=int(row["generation"]),
+                    fitness=float(row["fitness"]),
+                    best_fitness=float(row["best_fitness"]),
+                    selection_fitness=float(row["selection_fitness"]),
+                    avg_fitness=float(row["avg_fitness"]),
+                    x_pos=int(row["x_pos"]),
+                    best_x=int(row["best_x"]),
+                    frames=int(row["frames"]),
+                    wins=int(row["wins"]),
+                    selection_x=int(row["selection_x"]),
+                    checkpoint_x=int(row["checkpoint_x"]),
+                    mutation_rate=float(row["mutation_rate"]),
+                    stagnant_generations=int(row["stagnant_generations"]),
+                )
+            )
+    return records
+
+
+def make_population_from_best(best_genome: np.ndarray, cfg: GAConfig, genome_length: int, action_count: int) -> list[np.ndarray]:
+    best_genome = resize_genome(best_genome, genome_length, action_count)
+    population = [best_genome.copy()]
+    mutated_count = max(1, cfg.population - max(1, int(cfg.population * cfg.random_fraction)))
+    while len(population) < mutated_count:
+        population.append(mutate(best_genome, cfg.mutation_rate, action_count))
+    while len(population) < cfg.population:
+        population.append(random_genome(genome_length, action_count))
+    return population
+
+
+def normalize_population(population, cfg: GAConfig, genome_length: int, action_count: int) -> list[np.ndarray]:
+    normalized = [resize_genome(genome, genome_length, action_count) for genome in population]
+    if not normalized:
+        return [random_genome(genome_length, action_count) for _ in range(cfg.population)]
+    while len(normalized) < cfg.population:
+        parent = random.choice(normalized)
+        normalized.append(mutate(parent, cfg.mutation_rate, action_count))
+    return normalized[: cfg.population]
+
+
+def load_resume_state(path, cfg: GAConfig, genome_length: int, action_count: int):
+    checkpoint = load_torch_checkpoint(path)
+    if checkpoint.get("algorithm") != "ga":
+        raise ValueError(f"Cannot resume GA from non-GA checkpoint: {path}")
+
+    best_genome = resize_genome(np.asarray(checkpoint["genome"]), genome_length, action_count)
+    best_result = RolloutResult(
+        float(checkpoint.get("fitness", 10.0**-5)),
+        int(checkpoint.get("x_pos", 0)),
+        int(checkpoint.get("frames", 0)),
+        bool(checkpoint.get("did_win", False)),
+        False,
+    )
+    best_x_seen = int(checkpoint.get("best_x_seen", checkpoint.get("x_pos", 0)))
+    completed_generation = int(checkpoint.get("generation", 0))
+    current_mutation_rate = float(checkpoint.get("current_mutation_rate", cfg.mutation_rate))
+    stagnant_generations = int(checkpoint.get("stagnant_generations", 0))
+
+    if "population" in checkpoint:
+        population = normalize_population(checkpoint["population"], cfg, genome_length, action_count)
+        if "python_random_state" in checkpoint:
+            random.setstate(checkpoint["python_random_state"])
+        if "numpy_random_state" in checkpoint:
+            np.random.set_state(checkpoint["numpy_random_state"])
+        if "torch_random_state" in checkpoint:
+            torch.random.set_rng_state(checkpoint["torch_random_state"])
+        print(f"Resuming GA from {path} at generation {completed_generation}.")
+    else:
+        population = make_population_from_best(best_genome, cfg, genome_length, action_count)
+        print(
+            f"Checkpoint {path} has no saved population; starting a new population "
+            "around its best genome."
+        )
+
+    return population, best_genome, best_result, best_x_seen, completed_generation, current_mutation_rate, stagnant_generations
+
+
 def training_fitness(result: RolloutResult, cfg: GAConfig) -> float:
     if result.did_win:
         return result.fitness
@@ -95,24 +198,34 @@ def save_ga_checkpoint(
     result: RolloutResult,
     env_cfg: EnvConfig,
     action_count: int,
+    population: list[np.ndarray] | None = None,
+    current_mutation_rate: float | None = None,
+    stagnant_generations: int = 0,
+    best_x_seen: int | None = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "algorithm": "ga",
-            "genome": genome.astype(np.uint8),
-            "generation": generation,
-            "fitness": result.fitness,
-            "x_pos": result.x_pos,
-            "frames": result.frames,
-            "did_win": result.did_win,
-            "env_config": env_cfg,
-            "action_count": action_count,
-            "genome_type": "action_sequence",
-            "genome_length": int(len(genome)),
-        },
-        path,
-    )
+    checkpoint = {
+        "algorithm": "ga",
+        "genome": genome.astype(np.uint8),
+        "generation": generation,
+        "fitness": result.fitness,
+        "x_pos": result.x_pos,
+        "frames": result.frames,
+        "did_win": result.did_win,
+        "env_config": env_cfg,
+        "action_count": action_count,
+        "genome_type": "action_sequence",
+        "genome_length": int(len(genome)),
+        "current_mutation_rate": current_mutation_rate,
+        "stagnant_generations": stagnant_generations,
+        "best_x_seen": result.x_pos if best_x_seen is None else best_x_seen,
+        "python_random_state": random.getstate(),
+        "numpy_random_state": np.random.get_state(),
+        "torch_random_state": torch.random.get_rng_state(),
+    }
+    if population is not None:
+        checkpoint["population"] = [np.asarray(item, dtype=np.uint8) for item in population]
+    torch.save(checkpoint, path)
 
 
 def train_ga(env_cfg: EnvConfig, tile_cfg: TileConfig, ga_cfg: GAConfig, device: torch.device) -> None:
@@ -124,23 +237,39 @@ def train_ga(env_cfg: EnvConfig, tile_cfg: TileConfig, ga_cfg: GAConfig, device:
 
     action_count = len(ACTION_SETS[env_cfg.action_set])
     genome_length = ga_cfg.genome_length or max(1, int(np.ceil(env_cfg.max_steps / max(1, env_cfg.action_repeat))))
-    population = [random_genome(genome_length, action_count) for _ in range(ga_cfg.population)]
+    if ga_cfg.resume is not None:
+        (
+            population,
+            best_genome,
+            best_result,
+            best_x_seen,
+            completed_generation,
+            current_mutation_rate,
+            stagnant_generations,
+        ) = load_resume_state(ga_cfg.resume, ga_cfg, genome_length, action_count)
+        records = load_ga_records(ga_cfg.history_csv)
+    else:
+        population = [random_genome(genome_length, action_count) for _ in range(ga_cfg.population)]
+        best_genome = population[0]
+        best_result = RolloutResult(10.0**-5, 0, 0, False, False)
+        best_x_seen = 0
+        completed_generation = 0
+        current_mutation_rate = ga_cfg.mutation_rate
+        stagnant_generations = 0
+        records: list[GARecord] = []
 
-    best_genome = population[0]
-    best_result = RolloutResult(10.0**-5, 0, 0, False, False)
-    best_x_seen = 0
-    records: list[GARecord] = []
-    if ga_cfg.history_csv.exists():
+    if ga_cfg.resume is None and ga_cfg.history_csv.exists():
         ga_cfg.history_csv.unlink()
     started = time.time()
     worker_count = max(1, min(ga_cfg.workers, ga_cfg.population))
     executor = ProcessPoolExecutor(max_workers=worker_count) if worker_count > 1 else None
     local_env = MarioEnv(env_cfg.world, env_cfg.stage, env_cfg.action_set) if worker_count == 1 else None
-    stagnant_generations = 0
-    current_mutation_rate = ga_cfg.mutation_rate
+    start_generation = completed_generation + 1
+    end_generation = completed_generation + ga_cfg.generations
 
     try:
-        for generation in range(1, ga_cfg.generations + 1):
+        for generation in range(start_generation, end_generation + 1):
+            session_generation = generation - completed_generation
             if worker_count == 1:
                 evaluated: list[tuple[RolloutResult, np.ndarray]] = []
                 for index, genome in enumerate(population):
@@ -183,6 +312,10 @@ def train_ga(env_cfg: EnvConfig, tile_cfg: TileConfig, ga_cfg: GAConfig, device:
                     best_result,
                     env_cfg,
                     action_count,
+                    population=population,
+                    current_mutation_rate=current_mutation_rate,
+                    stagnant_generations=stagnant_generations,
+                    best_x_seen=best_x_seen,
                 )
 
             has_winning_checkpoint = best_result.did_win
@@ -218,16 +351,16 @@ def train_ga(env_cfg: EnvConfig, tile_cfg: TileConfig, ga_cfg: GAConfig, device:
 
             elapsed = time.time() - started
             print(
-                f"GA generation {generation:03d}/{ga_cfg.generations} | "
+                f"GA generation {generation:03d}/{end_generation} | "
                 f"fitness {generation_exam_best.fitness:.1f} | best {best_result.fitness:.1f} | "
                 f"x {generation_exam_best.x_pos} | best x {best_x_seen} | wins {wins} | "
                 f"selection x {generation_selection_best.x_pos} | "
                 f"mutation {current_mutation_rate:.3f} | "
                 f"{'saved' if improved_checkpoint else f'stale {stagnant_generations}'} | "
-                f"workers {worker_count} | {elapsed / generation:.1f}s/gen"
+                f"workers {worker_count} | {elapsed / session_generation:.1f}s/gen"
             )
 
-            if generation % max(1, ga_cfg.plot_every) == 0 or generation == ga_cfg.generations:
+            if session_generation % max(1, ga_cfg.plot_every) == 0 or generation == end_generation:
                 save_plot(ga_cfg.plot_path, records, "Mario GA training", "generation")
 
             elite_count = max(1, int(ga_cfg.population * ga_cfg.elite_fraction))
@@ -241,11 +374,34 @@ def train_ga(env_cfg: EnvConfig, tile_cfg: TileConfig, ga_cfg: GAConfig, device:
             while len(next_population) < ga_cfg.population:
                 next_population.append(random_genome(genome_length, action_count))
             population = next_population
+            save_ga_checkpoint(
+                ga_cfg.checkpoint,
+                best_genome,
+                generation,
+                best_result,
+                env_cfg,
+                action_count,
+                population=population,
+                current_mutation_rate=current_mutation_rate,
+                stagnant_generations=stagnant_generations,
+                best_x_seen=best_x_seen,
+            )
     finally:
         if local_env is not None:
             local_env.close()
         if executor is not None:
             executor.shutdown()
 
-    save_ga_checkpoint(ga_cfg.checkpoint, best_genome, ga_cfg.generations, best_result, env_cfg, action_count)
+    save_ga_checkpoint(
+        ga_cfg.checkpoint,
+        best_genome,
+        end_generation,
+        best_result,
+        env_cfg,
+        action_count,
+        population=population,
+        current_mutation_rate=current_mutation_rate,
+        stagnant_generations=stagnant_generations,
+        best_x_seen=best_x_seen,
+    )
     save_plot(ga_cfg.plot_path, records, "Mario GA training", "generation")
